@@ -15,6 +15,7 @@ and doomtp-bot, and the conventions both follow ([docs/conventions.md](docs/conv
 | `vex_platform.audit` | One `audit_log` shape, written with the driver the app already uses (psycopg or SQLAlchemy) inside the change's own transaction; `audit_router` serves `GET /audit`; `AuditRefusalsMiddleware` records refused and failed writes. |
 | `vex_platform.api` | RFC 9457 problem+json errors, `X-Request-ID`, `{items, next_cursor}` pages with opaque cursors, a Pydantic base model with ISO 8601 UTC timestamps. |
 | `vex_platform.actor` | `Actor(kind, id, login, via)`: who did something, shared by requests, audit rows and job runs. |
+| `vex_platform.embeds` | Link previews for a single-page app: `with_embed(index_html, Embed(...))` puts one page's title, text and picture into the HTML preview bots read. |
 | `vex_platform.logging` | structlog setup (JSON or console) that also renders stdlib logging, with URL query redaction. |
 | `vex_platform.migrations` | The frozen SQL for the jobs schema and the audit table, applied from each app's own Alembic revisions. |
 

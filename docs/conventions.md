@@ -63,6 +63,15 @@ These rules apply to everything under `/api/v2`. The v1 routes keep their curren
   - A route that acts needs an actor; without one it returns 401.
 - **Verbs:** state changes are `POST /things/{id}/<verb>` (`/jobs/12/cancel`), and field edits are `PATCH /things/{id}`.
 
+## Link previews
+
+Preview bots don't run a site's JavaScript, so a page with its own preview is answered by a backend, with
+`vex_platform.embeds.with_embed(shell, Embed(...))`:
+
+- `shell` is the site's own `index.html`, read again often enough that a deploy reaches it. People and bots get the same page.
+- URLs are absolute, and the image is a JPEG or PNG.
+- A preview is kept by whoever fetched it, so nothing goes in that may have to be taken back, such as someone's comment.
+
 ## Audit
 
 There is one table shape, `audit_log`, created by `migrations.audit_sql(1, table=...)`:

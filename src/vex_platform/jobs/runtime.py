@@ -33,14 +33,13 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from ..actor import SYSTEM, Actor
-from ..audit import psycopg as audit_pg
 from ..audit.model import AuditEntry
 from .context import StepContext
 from .errors import InvalidJob, JobConflict, JobNotFound, RunStopped, SkipTo, StepDeferred, StepError, StepRefused
 from .events import RunEvents
 from .registry import JobKind, Registry
 from .run import ACTIVE, FINISHED, SELECT, STATES, JobRun
-from .schedules import SchedulesMixin
+from .schedules import SchedulesMixin, _now
 
 log = structlog.get_logger(__name__)
 
@@ -48,6 +47,11 @@ TASK_NAME = "vex.run"
 # A ``doing`` job whose worker sent no heartbeat for this long, or has no worker row, is stalled
 # (the default of procrastinate's get_stalled_jobs).
 STALLED_AFTER = 30.0
+# True when the procrastinate_jobs row ``j`` has no live worker; the parameter is STALLED_AFTER.
+_NO_LIVE_WORKER = (
+    "NOT EXISTS (SELECT 1 FROM procrastinate_workers w WHERE w.id = j.worker_id"
+    " AND w.last_heartbeat >= now() - make_interval(secs => %s))"
+)
 OnDuplicate = Literal["return", "merge", "raise"]
 Hook = Callable[[str, JobRun], Any]
 
@@ -55,10 +59,6 @@ Hook = Callable[[str, JobRun], Any]
 class Enqueued(NamedTuple):
     run: JobRun
     created: bool  # False: an existing run with the same queued_key/active_key was returned
-
-
-def _now() -> dt.datetime:
-    return dt.datetime.now(dt.UTC)
 
 
 class Limiter:
@@ -183,7 +183,7 @@ class JobRuntime(SchedulesMixin):
             await self._execute(context, run_id)
 
         self.task = self.app.task(name=TASK_NAME, pass_context=True)(vex_run)
-        self._tasks: dict[int, asyncio.Task[Any]] = {}  # runs executing in this process
+        self._executing: set[int] = set()  # runs executing in this process
         self._cancelling: set[int] = set()  # of those, the ones asked to stop
         self._background: list[asyncio.Task[Any]] = []
         self._worker: asyncio.Task[Any] | None = None
@@ -308,6 +308,10 @@ class JobRuntime(SchedulesMixin):
             raise JobNotFound(run_id)
         return JobRun.from_row(row)
 
+    async def _checkpoint(self, conn: AsyncConnection[Any], ctx: StepContext, **values: Any) -> JobRun:
+        """``_update`` the step's run, saving the payload and subject its context holds."""
+        return await self._update(conn, ctx.run_id, payload=ctx.payload, subject=ctx.subject, **values)
+
     def _scheduled(self, run: JobRun) -> bool:
         """Whether ``run`` starts later than the next ``reconcile()``: it waits with no procrastinate
         job, so it holds no lock (a todo job would hold back every later run with the same lock)."""
@@ -346,9 +350,8 @@ class JobRuntime(SchedulesMixin):
         with the run's change, and without an error when another process got there first."""
         row = await self._one(
             conn,
-            "DELETE FROM procrastinate_jobs j WHERE j.id = %s AND j.status = 'doing' AND NOT EXISTS ("
-            " SELECT 1 FROM procrastinate_workers w WHERE w.id = j.worker_id"
-            " AND w.last_heartbeat >= now() - make_interval(secs => %s)) RETURNING j.id",
+            "DELETE FROM procrastinate_jobs j WHERE j.id = %s AND j.status = 'doing'"
+            f" AND {_NO_LIVE_WORKER} RETURNING j.id",
             (job_id, STALLED_AFTER),
         )
         return row is not None
@@ -365,9 +368,7 @@ class JobRuntime(SchedulesMixin):
         after: Any = None,
         detail: Any = None,
     ) -> None:
-        if self.audit_table is None:
-            return
-        await audit_pg.record(
+        await self._record(
             conn,
             AuditEntry(
                 action,
@@ -380,7 +381,6 @@ class JobRuntime(SchedulesMixin):
                 request_id=request_id,
                 job_run_id=run.id,
             ),
-            table=self.audit_table,
         )
 
     def _hook(self, event: str, run: JobRun) -> None:
@@ -480,7 +480,6 @@ class JobRuntime(SchedulesMixin):
         at most ``limit``. Returns (root id, runs, whether some were left out). A run that nothing queued
         and that queued nothing comes back alone."""
         async with self.transaction(conn) as c:
-            await self.get(run_id, conn=c)
             up = await self._one(
                 c,
                 "WITH RECURSIVE up(id, parent_id, depth) AS ("
@@ -490,7 +489,9 @@ class JobRuntime(SchedulesMixin):
                 " SELECT id FROM up ORDER BY depth DESC LIMIT 1",
                 (run_id,),
             )
-            root = up["id"] if up else run_id
+            if up is None:  # the CTE starts at run_id, so no row means there is no such run
+                raise JobNotFound(run_id)
+            root = up["id"]
             rows = await self._all(
                 c,
                 "WITH RECURSIVE down(id, depth) AS ("
@@ -581,19 +582,22 @@ class JobRuntime(SchedulesMixin):
                         async with c.transaction():
                             run = await self._insert(
                                 c,
-                                kind,
-                                subject,
-                                payload,
-                                state,
-                                first,
-                                pause_before,
-                                not_before,
-                                queued_key,
-                                active_key,
-                                actor,
-                                scope,
-                                parent_id,
-                                schedule_id,
+                                kind=kind,
+                                subject=subject,
+                                payload=payload,
+                                state=state,
+                                step=first,
+                                pause_before=list(pause_before) if pause_before is not None else None,
+                                not_before=not_before,
+                                queued_key=queued_key,
+                                active_key=active_key,
+                                actor_kind=actor.kind,
+                                actor_id=actor.id,
+                                actor_login=actor.login,
+                                via=actor.via,
+                                scope=scope,
+                                parent_id=parent_id,
+                                schedule_id=schedule_id,
                             )
                     except errors.UniqueViolation:
                         continue  # a concurrent enqueue won: go and find its run
@@ -605,9 +609,8 @@ class JobRuntime(SchedulesMixin):
                     await self._audit(c, "job.enqueue", run, actor, request_id, scope, after=after)
                     created = True
                 else:
-                    run, created = await self._on_duplicate(
-                        c, existing, payload, on_duplicate, merge, actor, request_id, scope
-                    )
+                    run = await self._on_duplicate(c, existing, payload, on_duplicate, merge, actor, request_id, scope)
+                    created = False
             if created:
                 log.info("jobs.enqueued", run_id=run.id, kind=kind, subject=subject, state=state, actor=actor.label())
             return Enqueued(run, created)
@@ -628,47 +631,13 @@ class JobRuntime(SchedulesMixin):
         )
         return JobRun.from_row(row) if row else None
 
-    async def _insert(
-        self,
-        conn: AsyncConnection[Any],
-        kind: str,
-        subject: str | None,
-        payload: dict[str, Any],
-        state: str,
-        step: str,
-        pause_before: Sequence[str] | None,
-        not_before: dt.datetime | None,
-        queued_key: str | None,
-        active_key: str | None,
-        actor: Actor,
-        scope: str | None,
-        parent_id: int | None = None,
-        schedule_id: int | None = None,
-    ) -> JobRun:
+    async def _insert(self, conn: AsyncConnection[Any], **values: Any) -> JobRun:
+        """Insert a run; the keys of ``values`` become column names, so they never come from input."""
+        columns = ", ".join(values)
+        placeholders = ", ".join(f"%({k})s" for k in values)
+        params = {k: Jsonb(v) if k == "payload" else v for k, v in values.items()}
         row = await self._one(
-            conn,
-            "INSERT INTO job_runs (kind, subject, payload, state, step, pause_before, not_before, queued_key,"
-            " active_key, actor_kind, actor_id, actor_login, via, scope, parent_id, schedule_id)"
-            " VALUES (%s, %s, %s, %s,"
-            f" %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING {SELECT}",
-            (
-                kind,
-                subject,
-                Jsonb(payload),
-                state,
-                step,
-                list(pause_before) if pause_before is not None else None,
-                not_before,
-                queued_key,
-                active_key,
-                actor.kind,
-                actor.id,
-                actor.login,
-                actor.via,
-                scope,
-                parent_id,
-                schedule_id,
-            ),
+            conn, f"INSERT INTO job_runs ({columns}) VALUES ({placeholders}) RETURNING {SELECT}", params
         )
         assert row is not None
         return JobRun.from_row(row)
@@ -683,7 +652,7 @@ class JobRuntime(SchedulesMixin):
         actor: Actor,
         request_id: str | None,
         scope: str | None,
-    ) -> tuple[JobRun, bool]:
+    ) -> JobRun:
         if on_duplicate == "raise":
             raise JobConflict(f"run {existing.id} of {existing.kind!r} is already {existing.state}")
         if on_duplicate == "merge" and existing.state == "queued":
@@ -695,8 +664,8 @@ class JobRuntime(SchedulesMixin):
                 await self._audit(
                     conn, "job.merge", run, actor, request_id, scope, before=existing.payload, after=merged
                 )
-                return run, False
-        return existing, False
+                return run
+        return existing
 
     async def pause(
         self,
@@ -866,7 +835,7 @@ class JobRuntime(SchedulesMixin):
         if new.state != "running":
             self._hook("cancelled", new)
             return new
-        if run_id in self._tasks:
+        if run_id in self._executing:
             self._cancelling.add(run_id)
         if self.registry.get(new.kind).cancel_mode == "interrupt" and new.procrastinate_job_id is not None:
             # The worker that runs it (in any process) cancels the step's task.
@@ -954,7 +923,7 @@ class JobRuntime(SchedulesMixin):
             for row in rows:
                 run = JobRun.from_row(row)
                 status = row["job_status"]
-                if run.id in self._tasks:
+                if run.id in self._executing:
                     continue
                 if status == "doing":
                     assert run.procrastinate_job_id is not None  # the join found its job
@@ -975,8 +944,7 @@ class JobRuntime(SchedulesMixin):
             orphans = await self._all(
                 c,
                 "DELETE FROM procrastinate_jobs j WHERE j.task_name = %s AND j.status = 'doing'"
-                " AND NOT EXISTS (SELECT 1 FROM procrastinate_workers w WHERE w.id = j.worker_id"
-                " AND w.last_heartbeat >= now() - make_interval(secs => %s))"
+                f" AND {_NO_LIVE_WORKER}"
                 " AND NOT EXISTS (SELECT 1 FROM job_runs r WHERE r.procrastinate_job_id = j.id"
                 " AND r.state IN ('queued', 'running')) RETURNING j.id, j.lock",
                 (TASK_NAME, STALLED_AFTER),
@@ -1013,13 +981,13 @@ class JobRuntime(SchedulesMixin):
 
     async def _save(self, ctx: StepContext) -> None:
         async with self.transaction() as c:
-            await self._update(c, ctx.run_id, payload=ctx.payload, subject=ctx.subject)
+            await self._checkpoint(c, ctx)
 
     async def _audit_step(self, entry: AuditEntry) -> int | None:
         if self.audit_table is None:
             return None
         async with self.transaction() as c:
-            return await audit_pg.record(c, entry, table=self.audit_table)
+            return await self._record(c, entry)
 
     async def _execute(self, context: procrastinate.JobContext, run_id: int) -> None:
         job_id = context.job.id
@@ -1058,11 +1026,11 @@ class JobRuntime(SchedulesMixin):
                     )
                 self._hook("failed", run)
                 return
-            self._tasks[run_id] = asyncio.current_task()  # type: ignore[assignment]
+            self._executing.add(run_id)
             with structlog.contextvars.bound_contextvars(run_id=run_id, kind=run.kind):
                 await self._run_steps(run, kind)
         finally:
-            self._tasks.pop(run_id, None)
+            self._executing.discard(run_id)
             self._cancelling.discard(run_id)
 
     async def _run_steps(self, run: JobRun, kind: JobKind) -> None:
@@ -1099,13 +1067,11 @@ class JobRuntime(SchedulesMixin):
                     self._hook("paused", ctx.run)
                     return
             async with self.transaction() as c:
-                done = await self._update(
+                done = await self._checkpoint(
                     c,
-                    run.id,
+                    ctx,
                     state="succeeded",
                     step=None,
-                    payload=ctx.payload,
-                    subject=ctx.subject,
                     last_error=None,
                     not_before=None,
                     pause_next=False,
@@ -1134,7 +1100,7 @@ class JobRuntime(SchedulesMixin):
         """Checkpoint ``step`` as the next one; then stop (cancel requested), pause (a gate) or go."""
         async with self.transaction() as c:
             run = await self._lock_run(c, ctx.run_id)
-            await self._update(c, ctx.run_id, step=step, payload=ctx.payload, subject=ctx.subject)
+            await self._checkpoint(c, ctx, step=step)
             if run.cancel_requested:
                 return "stop"
             # The registry's kind, not ctx.kind: its default gates may have changed since the run started.
@@ -1152,21 +1118,11 @@ class JobRuntime(SchedulesMixin):
             async with self.transaction() as c:
                 run = await self._lock_run(c, ctx.run_id)
                 if run.cancel_requested:
-                    run = await self._update(
-                        c,
-                        run.id,
-                        state="cancelled",
-                        step=current,
-                        payload=ctx.payload,
-                        subject=ctx.subject,
-                        finished_at=_now(),
-                    )
+                    run = await self._checkpoint(c, ctx, state="cancelled", step=current, finished_at=_now())
                     ctx.log.info("cancelled")
                     event = "cancelled"
                 else:
-                    run = await self._update(
-                        c, run.id, state="queued", step=current, payload=ctx.payload, subject=ctx.subject
-                    )
+                    run = await self._checkpoint(c, ctx, state="queued", step=current)
                     run = await self._defer(c, run)
                     ctx.log.info("interrupted by shutdown; will resume at step %s", current)
                     event = "requeued"
@@ -1181,31 +1137,25 @@ class JobRuntime(SchedulesMixin):
         async with self.transaction() as c:
             run = await self._lock_run(c, ctx.run_id)
             attempts = run.attempts + 1
-            common = {
-                "step": current,
-                "attempts": attempts,
-                "last_error": err,
-                "payload": ctx.payload,
-                "subject": ctx.subject,
-            }
+            common = {"step": current, "attempts": attempts, "last_error": err}
             if run.cancel_requested:
-                run = await self._update(c, run.id, state="cancelled", finished_at=_now(), **common)
+                run = await self._checkpoint(c, ctx, state="cancelled", finished_at=_now(), **common)
                 event = "cancelled"
             elif isinstance(exc, StepDeferred):
-                run = await self._update(
-                    c, run.id, state="queued", not_before=max(exc.until, _now()), **{**common, "attempts": 0}
+                run = await self._checkpoint(
+                    c, ctx, state="queued", not_before=max(exc.until, _now()), **{**common, "attempts": 0}
                 )
                 run = await self._defer(c, run, hold=True)
                 ctx.log.warning("step %s deferred until %s: %s", current, exc.until.isoformat(), exc)
                 event = "deferred"
             elif isinstance(exc, StepRefused) or attempts >= max_attempts:
-                run = await self._update(c, run.id, state="failed", finished_at=_now(), **common)
+                run = await self._checkpoint(c, ctx, state="failed", finished_at=_now(), **common)
                 ctx.log.error("failed: %s", exc)
                 event = "failed"
             else:
                 delay = kind.retry_delay(attempts)
-                run = await self._update(
-                    c, run.id, state="queued", not_before=_now() + dt.timedelta(seconds=delay), **common
+                run = await self._checkpoint(
+                    c, ctx, state="queued", not_before=_now() + dt.timedelta(seconds=delay), **common
                 )
                 run = await self._defer(c, run, hold=True)
                 ctx.log.warning("step %s failed (%s); retry %d in %gs", current, exc, attempts, delay)

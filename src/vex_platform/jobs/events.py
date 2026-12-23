@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 from collections import defaultdict, deque
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import structlog
 from psycopg.errors import CheckViolation
@@ -22,7 +22,7 @@ from psycopg_pool import AsyncConnectionPool
 log = structlog.get_logger(__name__)
 
 Level = Literal["debug", "info", "warning", "error"]
-LEVELS = ("debug", "info", "warning", "error")
+LEVELS: tuple[str, ...] = get_args(Level)
 UNITS = ("items", "parts", "bytes", "percent", "seconds")
 MAX_PER_RUN = 20_000  # log lines; progress reports are kept apart (one per run and step)
 PRUNE_EVERY = 100  # log lines per run between prunes

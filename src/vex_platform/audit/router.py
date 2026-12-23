@@ -14,7 +14,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from ..actor import Actor
 from ..api.errors import ApiError, under
 from ..api.models import ApiModel, UtcDatetime
-from ..api.pagination import MAX_LIMIT, Page, decode_cursor, page_of
+from ..api.pagination import MAX_LIMIT, Page, _decode_id, page_of
 from . import psycopg as audit_pg
 from .model import AuditEntry
 
@@ -74,7 +74,7 @@ def audit_router(
         cursor: str | None = None,
         limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = 50,
     ) -> Page[Any]:
-        key = decode_cursor(cursor, size=1, ints=True)
+        before_id = _decode_id(cursor)
         caller = getattr(request.state, "actor", None)
         me = (caller.kind, caller.id) if isinstance(caller, Actor) and caller.id else None
         scopes = await visible_scopes(request) if visible_scopes else None
@@ -90,7 +90,7 @@ def audit_router(
                 conn,
                 table=table,
                 limit=limit + 1,
-                before_id=int(key[0]) if key else None,
+                before_id=before_id,
                 actor_kind=actor_kind,
                 actor_id=actor_id,
                 action=action,

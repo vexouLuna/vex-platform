@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import datetime as dt
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from ..actor import Actor
 
 State = Literal["queued", "running", "paused", "succeeded", "failed", "cancelled"]
-STATES: tuple[str, ...] = ("queued", "running", "paused", "succeeded", "failed", "cancelled")
+STATES: tuple[str, ...] = get_args(State)
 ACTIVE: tuple[str, ...] = ("queued", "running", "paused")
 FINISHED: tuple[str, ...] = ("succeeded", "failed", "cancelled")
 

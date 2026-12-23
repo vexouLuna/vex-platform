@@ -31,7 +31,7 @@ from ..actor import Actor
 from ..api.errors import ApiError
 from ..api.middleware import request_id
 from ..api.models import ApiModel, UtcDatetime
-from ..api.pagination import MAX_LIMIT, Page, decode_cursor, encode_cursor, page_of
+from ..api.pagination import MAX_LIMIT, Page, _decode_id, encode_cursor, page_of
 from .errors import InvalidJob, JobConflict, JobNotFound
 from .events import Level
 from .run import STATES, JobRun
@@ -249,7 +249,7 @@ def jobs_router(
         cursor: str | None = None,
         limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = 50,
     ) -> Page[Any]:
-        key = decode_cursor(cursor, size=1, ints=True)
+        before_id = _decode_id(cursor)
         runs = await call(
             runtime.list,
             states=state,
@@ -257,7 +257,7 @@ def jobs_router(
             subject=subject,
             parent_id=parent,
             dismissed=dismissed,
-            before_id=int(key[0]) if key else None,
+            before_id=before_id,
             limit=limit + 1,
         )
         return page_of([out(r) for r in runs], limit, lambda r: [r.id])
@@ -358,9 +358,9 @@ def jobs_router(
     ) -> EventPage:
         await call(runtime.get, run_id)
         if before is not None or tail:
-            key = decode_cursor(before, size=1, ints=True)
+            before_id = _decode_id(before)
             rows = await runtime.events.list(
-                run_id, before=int(key[0]) if key else None, newest=True, min_level=min_level, limit=limit + 1
+                run_id, before=before_id, newest=True, min_level=min_level, limit=limit + 1
             )
             older = len(rows) > limit
             items = [EventOut(**r) for r in (rows[1:] if older else rows)]
@@ -369,8 +369,7 @@ def jobs_router(
                 next_cursor=encode_cursor([items[-1].id if items else 0]),
                 prev_cursor=encode_cursor([items[0].id]) if older else None,
             )
-        key = decode_cursor(cursor, size=1, ints=True)
-        after = int(key[0]) if key else 0
+        after = _decode_id(cursor) or 0
         rows = await runtime.events.list(run_id, after=after, min_level=min_level, limit=limit)
         items = [EventOut(**r) for r in rows]
         # Never null: a client tails the log by passing the last cursor back.

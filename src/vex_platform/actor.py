@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 ActorKind = Literal["user", "api_key", "system", "job", "anonymous"]
 Via = Literal["api", "web", "chat", "cli", "job", "system"]
 
-ACTOR_KINDS: tuple[str, ...] = ("user", "api_key", "system", "job", "anonymous")
-VIAS: tuple[str, ...] = ("api", "web", "chat", "cli", "job", "system")
+ACTOR_KINDS: tuple[str, ...] = get_args(ActorKind)
+VIAS: tuple[str, ...] = get_args(Via)
 
 
 @dataclass(frozen=True, slots=True)

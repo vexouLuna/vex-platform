@@ -83,6 +83,12 @@ class SchedulesMixin:
             raise ScheduleNotFound(schedule_id)
         return Schedule.from_row(row)
 
+    async def _record(self, conn: AsyncConnection[Any], entry: AuditEntry) -> int | None:
+        """Write ``entry`` on ``conn``; nothing without an ``audit_table``."""
+        if self.audit_table is None:
+            return None
+        return await audit_pg.record(conn, entry, table=self.audit_table)
+
     async def _audit_schedule(
         self,
         conn: AsyncConnection[Any],
@@ -93,8 +99,6 @@ class SchedulesMixin:
         before: Any = None,
         after: Any = None,
     ) -> None:
-        if self.audit_table is None:
-            return
         entry = AuditEntry(
             f"schedule.{verb}",
             actor=actor,
@@ -103,7 +107,7 @@ class SchedulesMixin:
             after=after,
             request_id=request_id,
         )
-        await audit_pg.record(conn, entry, table=self.audit_table)
+        await self._record(conn, entry)
 
     def _check_schedule(self, kind: str, cron: str, *, seeded: bool = False) -> dt.datetime:
         self.registry.get(kind)  # type: ignore[attr-defined]
@@ -176,6 +180,18 @@ class SchedulesMixin:
             raise ScheduleNotFound(schedule_id)
         return Schedule.from_row(row)
 
+    async def _set_schedule(
+        self, c: AsyncConnection[Any], schedule_id: int, sets: str, params: dict[str, Any]
+    ) -> Schedule:
+        """UPDATE one schedule; ``sets`` is SQL built in this module, its values go in ``params``."""
+        row = await self._one(  # type: ignore[attr-defined]
+            c,
+            f"UPDATE job_schedules SET {sets}, updated_at = now() WHERE id = %(_id)s RETURNING {COLUMNS}",
+            {**params, "_id": schedule_id},
+        )
+        assert row is not None
+        return Schedule.from_row(row)
+
     async def update_schedule(
         self,
         schedule_id: int,
@@ -201,13 +217,7 @@ class SchedulesMixin:
             if not sets:
                 return old
             cols = ", ".join(f"{k} = %({k})s" for k in sets)
-            row = await self._one(  # type: ignore[attr-defined]
-                c,
-                f"UPDATE job_schedules SET {cols}, updated_at = now() WHERE id = %(_id)s RETURNING {COLUMNS}",
-                {**sets, "_id": schedule_id},
-            )
-            assert row is not None
-            new = Schedule.from_row(row)
+            new = await self._set_schedule(c, schedule_id, cols, sets)
             await self._audit_schedule(
                 c, "update", new, actor, request_id, before={"cron": old.cron}, after={"cron": new.cron}
             )
@@ -227,13 +237,7 @@ class SchedulesMixin:
             old = await self._lock_schedule(c, schedule_id)
             if old.paused:
                 return old
-            row = await self._one(  # type: ignore[attr-defined]
-                c,
-                f"UPDATE job_schedules SET paused_at = now(), updated_at = now() WHERE id = %s RETURNING {COLUMNS}",
-                (schedule_id,),
-            )
-            assert row is not None
-            new = Schedule.from_row(row)
+            new = await self._set_schedule(c, schedule_id, "paused_at = now()", {})
             await self._audit_schedule(c, "pause", new, actor, request_id)
         return new
 
@@ -245,14 +249,9 @@ class SchedulesMixin:
             old = await self._lock_schedule(c, schedule_id)
             if not old.paused:
                 return old
-            row = await self._one(  # type: ignore[attr-defined]
-                c,
-                "UPDATE job_schedules SET paused_at = NULL, next_run_at = %s, updated_at = now() WHERE id = %s"
-                f" RETURNING {COLUMNS}",
-                (next_after(old.cron, _now()), schedule_id),
+            new = await self._set_schedule(
+                c, schedule_id, "paused_at = NULL, next_run_at = %(at)s", {"at": next_after(old.cron, _now())}
             )
-            assert row is not None
-            new = Schedule.from_row(row)
             await self._audit_schedule(c, "resume", new, actor, request_id)
         return new
 

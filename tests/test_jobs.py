@@ -406,10 +406,8 @@ async def test_reconcile_recovers_a_crashed_run(make_runtime):
     runtime = await make_runtime(three_steps(calls), start=False)
     run = (await runtime.enqueue("abc")).run
     # As a crash leaves it: the run marked running at step b, its job gone.
-    async with await psycopg.AsyncConnection.connect(DSN, autocommit=True) as conn:
-        await conn.execute("SET search_path TO jobs")  # procrastinate's triggers use unqualified names
-        await conn.execute("DELETE FROM jobs.procrastinate_jobs")
-        await conn.execute("UPDATE jobs.job_runs SET state = 'running', step = 'b' WHERE id = %s", (run.id,))
+    await jobs_sql("DELETE FROM jobs.procrastinate_jobs")
+    await jobs_sql("UPDATE jobs.job_runs SET state = 'running', step = 'b' WHERE id = %s", (run.id,))
     await runtime.start()  # reconciles first
     await wait_for(runtime, run.id, ["succeeded"])
     assert calls == ["b", "c"]
@@ -607,11 +605,7 @@ async def test_step_context_extras(make_runtime):
         await ctx.audit("vod.archive", target="vod:77")
 
     registry.kind("ctx", ["work"])
-    runtime = (
-        await make_runtime(registry, context_factory=AppContext, actor=None)
-        if False
-        else await make_runtime(registry, context_factory=AppContext)
-    )
+    runtime = await make_runtime(registry, context_factory=AppContext)
     run = (await runtime.enqueue("ctx", actor=VEX, scope="456")).run
     run = await wait_for(runtime, run.id, ["succeeded"])
     assert run.subject == "vod:77" and run.scope == "456"
@@ -896,10 +890,9 @@ def _hourly(calls: list[str]) -> Registry:
 
 
 async def _due(schedule_id: int) -> None:
-    with psycopg.connect(DSN, autocommit=True) as conn:
-        conn.execute(
-            "UPDATE jobs.job_schedules SET next_run_at = now() - interval '1 minute' WHERE id = %s", (schedule_id,)
-        )
+    await jobs_sql(
+        "UPDATE jobs.job_schedules SET next_run_at = now() - interval '1 minute' WHERE id = %s", (schedule_id,)
+    )
 
 
 async def test_schedule_tick_enqueues_due_and_skips_paused(make_runtime):

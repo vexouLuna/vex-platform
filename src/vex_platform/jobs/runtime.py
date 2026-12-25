@@ -918,7 +918,10 @@ class JobRuntime(SchedulesMixin):
                 c,
                 f"SELECT {', '.join('r.' + col for col in SELECT.split(', '))}, j.status::text AS job_status"
                 " FROM job_runs r LEFT JOIN procrastinate_jobs j ON j.id = r.procrastinate_job_id"
-                " WHERE r.state IN ('queued', 'running') FOR UPDATE OF r SKIP LOCKED",
+                " WHERE r.state IN ('queued', 'running')"
+                # A queued run with a waiting job is healthy: leave it unlocked for pause and cancel.
+                " AND NOT (r.state = 'queued' AND j.status::text IS NOT DISTINCT FROM 'todo')"
+                " FOR UPDATE OF r SKIP LOCKED",
             )
             for row in rows:
                 run = JobRun.from_row(row)
@@ -930,8 +933,6 @@ class JobRuntime(SchedulesMixin):
                     if not await self._finish_stalled(c, run.procrastinate_job_id):
                         continue  # a live worker has it
                     log.warning("jobs.stalled_job_ended", run_id=run.id, job_id=run.procrastinate_job_id)
-                elif status == "todo" and run.state == "queued":
-                    continue
                 elif status is None and run.state == "queued" and self._scheduled(run):
                     continue  # its time is past the next reconcile
                 if run.state == "running":

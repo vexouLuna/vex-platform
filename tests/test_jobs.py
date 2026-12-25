@@ -461,6 +461,51 @@ async def test_waiting_run_keeps_a_todo_job(make_runtime):
     await wait_for(runtime, second.id, ["succeeded"])
 
 
+async def test_reconcile_locks_only_the_runs_it_acts_on(make_runtime):
+    calls: list[str] = []
+    runtime = await make_runtime(three_steps(calls), start=False)
+    names = ["healthy", "lost", "crashed", "stalled", "running_todo", "failed_job"]
+    runs = {n: (await runtime.enqueue("abc", subject=n)).run for n in names}
+
+    async def job(name: str, sql: str) -> None:
+        await jobs_sql(sql, (runs[name].procrastinate_job_id,))
+
+    async def mark_running(name: str) -> None:
+        await jobs_sql("UPDATE job_runs SET state = 'running' WHERE id = %s", (runs[name].id,))
+
+    await job("lost", "DELETE FROM procrastinate_jobs WHERE id = %s")
+    await job("crashed", "DELETE FROM procrastinate_jobs WHERE id = %s")
+    await mark_running("crashed")
+    await job("stalled", "UPDATE procrastinate_jobs SET status = 'doing', worker_id = NULL WHERE id = %s")
+    await mark_running("running_todo")
+    await job("failed_job", "UPDATE procrastinate_jobs SET status = 'failed' WHERE id = %s")
+
+    # Hold reconcile() at its first write, with its transaction and row locks open.
+    entered, release = asyncio.Event(), asyncio.Event()
+    defer = runtime._defer
+
+    async def held_defer(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        await release.wait()
+        return await defer(*args, **kwargs)
+
+    runtime._defer = held_defer
+    reconciling = asyncio.create_task(runtime.reconcile())
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        taken = set()
+        for name, run in runs.items():
+            try:
+                await jobs_sql("SELECT 1 FROM job_runs WHERE id = %s FOR UPDATE NOWAIT", (run.id,))
+            except psycopg.errors.LockNotAvailable:
+                taken.add(name)
+        assert taken == set(names) - {"healthy"}
+    finally:
+        release.set()
+        touched = await reconciling
+    assert touched == 5
+
+
 async def test_reconcile_frees_a_queued_runs_stalled_job(make_runtime):
     calls: list[str] = []
     runtime = await make_runtime(locked(calls), start=False)

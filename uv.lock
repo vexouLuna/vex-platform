@@ -857,11 +857,11 @@ wheels = [
 
 [[package]]
 name = "types-croniter"
-version = "6.2.4.20261006"
+version = "8.0.1.20261223"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/7c/3d/ce852f015fd6ae2babd67b8e5a7c8dedb52f1cd717b6cac6da3483e82f89/types_croniter-6.2.4.20261006.tar.gz", hash = "sha256:7c2bccf800beed6f52ec89f5f8f23b2c0b0cd9c941f059c2a7405de0e62fb54b", size = 12368, upload-time = "2026-10-06T08:15:24.32Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c3/e1/759224d191ed2ebb922fb732678a9bf7808b42bac87299d6021591949f96/types_croniter-8.0.1.20261223.tar.gz", hash = "sha256:790eccd8ec1812979239361ac4a5a0014a6b00eb1b730d23208c2bf3b89169b4", size = 12687, upload-time = "2026-12-23T07:58:33.273Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e6/d0/98d0e4fb118717b308ddfad8ca18ba1cc2419439a224dc49a89a46067eea/types_croniter-6.2.4.20261006-py3-none-any.whl", hash = "sha256:1aff83e76866cd01abbe3bb3b18b27f038d65a097b5995bdcc11a658d972cfa0", size = 9787, upload-time = "2026-10-06T08:15:23.47Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/3a/17b9233a7e1e667ea4626a02c3c70daa90718c754a8c78b161019d9628fd/types_croniter-8.0.1.20261223-py3-none-any.whl", hash = "sha256:156434da96f590062c750a9cdb03fb7994552f5c857936f58e64ba2a822291d7", size = 9827, upload-time = "2026-12-23T07:58:32.41Z" },
 ]
 
 [[package]]
@@ -945,5 +945,5 @@ dev = [
     { name = "pytest-asyncio", specifier = ">=1.4.0" },
     { name = "ruff", specifier = ">=0.17.1" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.5" },
-    { name = "types-croniter", specifier = ">=6.0.0" },
+    { name = "types-croniter", specifier = ">=6.2.4.20261122" },
 ]

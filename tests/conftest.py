@@ -31,12 +31,8 @@ def dsn() -> str:
     with psycopg.connect(DSN, autocommit=True) as conn:
         conn.execute("DROP SCHEMA IF EXISTS jobs CASCADE")
         conn.execute("DROP TABLE IF EXISTS public.audit_log")
-        conn.execute(migrations.jobs_sql(1, schema="jobs"))
-        conn.execute(migrations.jobs_sql(2, schema="jobs"))
-        conn.execute(migrations.jobs_sql(3, schema="jobs"))
-        conn.execute(migrations.jobs_sql(4, schema="jobs"))
-        conn.execute(migrations.jobs_sql(5, schema="jobs"))
-        conn.execute(migrations.jobs_sql(6, schema="jobs"))
+        for revision in migrations.JOBS_REVISIONS:
+            conn.execute(migrations.jobs_sql(revision, schema="jobs"))
         conn.execute(migrations.audit_sql(1, table=AUDIT))
     return DSN
 

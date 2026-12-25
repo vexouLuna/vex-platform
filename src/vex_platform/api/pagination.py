@@ -50,6 +50,12 @@ def decode_cursor(value: str | None, size: int | None = None, *, ints: bool = Fa
     return key
 
 
+def _decode_id(value: str | None) -> int | None:
+    """The row id in a one-integer cursor; None without a cursor."""
+    key = decode_cursor(value, size=1, ints=True)
+    return int(key[0]) if key else None
+
+
 def limit_param(default: int = DEFAULT_LIMIT, maximum: int = MAX_LIMIT) -> Any:
     """A ``limit`` query parameter: ``limit: int = limit_param()``."""
     return Query(default, ge=1, le=maximum, description=f"Rows per page (max {maximum}).")

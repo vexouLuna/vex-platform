@@ -5,12 +5,12 @@ from __future__ import annotations
 import datetime as dt
 import re
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from ..actor import SYSTEM, Actor
 
 Outcome = Literal["ok", "denied", "failed"]
-OUTCOMES = ("ok", "denied", "failed")
+OUTCOMES: tuple[str, ...] = get_args(Outcome)
 
 # noun.verb, nouns may nest: vod.update, vod.chapters.replace, cc.create
 _ACTION = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
